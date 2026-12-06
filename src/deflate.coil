@@ -212,8 +212,8 @@ class BitWriter {
 class BitReader {
     pub bytes: Vec<byte>,
     pub pos: int,
-    acc: int,
-    nbits: int,
+    pub acc: int,
+    pub nbits: int,
 }
 
 class Huff {
@@ -222,7 +222,12 @@ class Huff {
     offs: Vec<int>,
     symbols: Vec<int>,
     maxbits: int,
+    // Indexed by the next TABLE_BITS input bits: `symbol * 16 + length` for
+    // a code of at most TABLE_BITS bits, 0 for a longer one.
+    table: Vec<int>,
 }
+
+const TABLE_BITS = 9;
 
 impl BitWriter {
     pub static fn new() -> BitWriter {
@@ -293,33 +298,42 @@ impl BitReader {
         return new BitReader(bytes, 0, 0, 0);
     }
 
-    pub fn get_bit() -> Result<int, DeflateError> {
-        if self.nbits == 0 {
-            if self.pos >= self.bytes.len() {
-                raise invalid("truncated");
-            }
-            self.acc = self.bytes[self.pos] as int;
+    // Tops `acc` up to at least 48 bits while input remains (bits are taken
+    // from the low end, so whole bytes go in above the ones held).
+    pub fn refill() {
+        let n = self.bytes.len();
+        while self.nbits <= 48 && self.pos < n {
+            self.acc = self.acc | ((self.bytes[self.pos] as int) << self.nbits);
             self.pos = self.pos + 1;
-            self.nbits = 8;
+            self.nbits = self.nbits + 8;
         }
-        let b = self.acc & 1;
-        self.acc = self.acc >> 1;
-        self.nbits = self.nbits - 1;
-        return b;
+    }
+
+    pub fn get_bit() -> Result<int, DeflateError> {
+        return self.get_bits(1)?;
     }
 
     pub fn get_bits(int n) -> Result<int, DeflateError> {
-        let v = 0;
-        let i = 0;
-        while i < n {
-            let b = self.get_bit()?;
-            v = v | (b << i);
-            i = i + 1;
+        if n == 0 {
+            return 0;
         }
+        if self.nbits < n {
+            self.refill();
+            if self.nbits < n {
+                raise invalid("truncated");
+            }
+        }
+        let v = self.acc & ((1 << n) - 1);
+        self.acc = self.acc >> n;
+        self.nbits = self.nbits - n;
         return v;
     }
 
+    // Drops the bits left of the current byte, and hands whole bytes already
+    // in `acc` back to `pos`, for a stored block.
     pub fn align() {
+        let whole = self.nbits / 8;
+        self.pos = self.pos - whole;
         self.acc = 0;
         self.nbits = 0;
     }
@@ -391,10 +405,55 @@ impl Huff {
             }
             sym = sym + 1;
         }
-        return new Huff(counts, first, offs, symbols, maxbits);
+        // Codes arrive most significant bit first, so a table index is the
+        // code reversed, with every filling of the bits above it.
+        let tsize = 1 << TABLE_BITS;
+        let table = zeros_int(tsize);
+        let fill = zeros_int(16);
+        ln = 1;
+        while ln <= 15 {
+            fill[ln] = first[ln];
+            ln = ln + 1;
+        }
+        sym = 0;
+        while sym < nsym {
+            let l = lengths[sym];
+            if l > 0 {
+                let c = fill[l];
+                fill[l] = c + 1;
+                if l <= TABLE_BITS {
+                    let rev = 0;
+                    let b = 0;
+                    while b < l {
+                        rev = (rev << 1) | ((c >> b) & 1);
+                        b = b + 1;
+                    }
+                    let entry = sym * 16 + l;
+                    let at = rev;
+                    while at < tsize {
+                        table[at] = entry;
+                        at = at + (1 << l);
+                    }
+                }
+            }
+            sym = sym + 1;
+        }
+        return new Huff(counts, first, offs, symbols, maxbits, table);
     }
 
     pub fn decode(BitReader br) -> Result<int, DeflateError> {
+        if br.nbits < TABLE_BITS {
+            br.refill();
+        }
+        if br.nbits >= TABLE_BITS {
+            let entry = self.table[br.acc & ((1 << TABLE_BITS) - 1)];
+            if entry != 0 {
+                let l = entry & 15;
+                br.acc = br.acc >> l;
+                br.nbits = br.nbits - l;
+                return entry >> 4;
+            }
+        }
         let code = 0;
         let ln = 1;
         while ln <= self.maxbits {
